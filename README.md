@@ -6,8 +6,10 @@ R.S.P.A separates responsibilities across three layers: **Safe Rust** owns the p
 
 > **Target:** Windows 10 (1903+) / Windows 11 x64 (`x86_64-pc-windows-gnu`) · **Cargo Dependencies:** `0` · **Format:** `0x03` (`73` B overhead, up to `64 KiB` plaintext) · **License:** [Apache-2.0](LICENSE) & [Third-Party Notices](THIRD_PARTY_NOTICES.md)
 
+ **WARNING — No Official Professional Security Audit (Use at Your Own Risk)**
+     No official independent or professional security audit has been performed on this project. Format `0x03`, its implementation, and the pinned `libsodium 1.0.22` binary have not undergone an independent
+    third-party cryptographic or security audit (OLDER VERSIONS HAVE). Use this software at your own risk, and do not rely on it for critical or irreversible data without independent verification and separate backups.
 ---
-
 ## Contents
 
 - [Architecture](#architecture)
