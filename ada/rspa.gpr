@@ -1,0 +1,16 @@
+library project RSPA is
+   for Languages use ("Ada", "C");
+   for Source_Dirs use (".", "../native");
+   for Object_Dir use external ("RSPA_ADA_OBJ", "obj");
+   for Library_Dir use external ("RSPA_ADA_LIB", "lib");
+   for Library_Name use "rspa_native";
+   for Library_Kind use "static";
+   for Library_Interface use ("Record_ABI");
+   for Library_Auto_Init use "false";
+   package Compiler is
+      for Default_Switches ("Ada") use ("-gnat2022", "-gnato", "-O2", "-fstack-protector-strong");
+      for Default_Switches ("C") use ("-O2", "-fstack-protector-strong", "-DSODIUM_STATIC",
+                                      "-I" & external ("RSPA_SODIUM_INCLUDE"));
+      for Local_Configuration_Pragmas use "runtime.adc";
+   end Compiler;
+end RSPA;

@@ -1,0 +1,12 @@
+[package]
+name = "rspa-record"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Rust/SPARK prototype of authenticated record format 0x03"
+links = "rspa_native"
+
+[profile.release]
+strip = "symbols"
+panic = "abort"
+overflow-checks = true
