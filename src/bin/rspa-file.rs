@@ -169,7 +169,11 @@ fn run() -> io::Result<ExitCode> {
             profiles::name(new)?,
             file::Passphrase::from_stdin()?,
         )?;
-        let _ = writeln!(io::stdout().lock(), "Wrote {}", new.to_string_lossy());
+        let _ = writeln!(
+            io::stdout().lock(),
+            "Wrote {}",
+            file::terminal_path(Path::new(new))
+        );
         return Ok(ExitCode::SUCCESS);
     }
     let _ = writeln!(io::stderr().lock(), "{USAGE}");
