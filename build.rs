@@ -5,7 +5,7 @@ unsafe extern "system" {
     fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
 }
 
-fn verify_tools(root: &Path) {
+fn system_directory() -> PathBuf {
     use std::os::windows::ffi::OsStringExt;
     let mut wide = [0u16; 32768];
     // SAFETY: Windows receives the capacity of the writable wide buffer.
@@ -14,8 +14,11 @@ fn verify_tools(root: &Path) {
         n > 0 && n < wide.len(),
         "cannot locate Windows system directory"
     );
-    let system = PathBuf::from(std::ffi::OsString::from_wide(&wide[..n]));
-    let status = Command::new(system.join("WindowsPowerShell/v1.0/powershell.exe"))
+    PathBuf::from(std::ffi::OsString::from_wide(&wide[..n]))
+}
+
+fn verify_tools(root: &Path) {
+    let status = Command::new(system_directory().join("WindowsPowerShell/v1.0/powershell.exe"))
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -30,9 +33,38 @@ fn verify_tools(root: &Path) {
         .expect("verify pinned compiler, build tools and headers");
     assert!(status.success(), "native toolchain integrity check failed");
     println!("cargo:rerun-if-changed=tools/setup.ps1");
-    for package in ["gnat-15.2", "gprbuild-25", "sodium-1.0.22"] {
+    for package in [
+        "gnat-15.2",
+        "gprbuild-25",
+        "sodium-1.0.22",
+        "llvm-ucrt-20261202",
+        "provider-ssp-cfg",
+    ] {
         println!("cargo:rerun-if-changed={}", root.join(package).display());
     }
+}
+
+fn native_command(exe: &Path, root: &Path, out: &Path) -> Command {
+    let system = system_directory();
+    let path = env::join_paths([
+        root.join("gnat-15.2/bin"),
+        root.join("gprbuild-25/bin"),
+        root.join("llvm-ucrt-20261202/bin"),
+        system.clone(),
+    ])
+    .expect("native tool path");
+    let temp = out.join("tmp");
+    fs::create_dir_all(&temp).expect("native build scratch directory");
+    let mut cmd = Command::new(exe);
+    cmd.env_clear()
+        .env("SystemRoot", system.parent().unwrap())
+        .env("WINDIR", system.parent().unwrap())
+        .env("ComSpec", system.join("cmd.exe"))
+        .env("PATH", path)
+        .env("TMP", &temp)
+        .env("TEMP", &temp)
+        .env("SOURCE_DATE_EPOCH", "0");
+    cmd
 }
 
 fn verify_rust() {
@@ -45,7 +77,7 @@ fn verify_rust() {
         version.status.success()
             && [
                 "release: 1.97.1",
-                "host: x86_64-pc-windows-gnu",
+                "host: x86_64-pc-windows-gnullvm",
                 "commit-hash: 8bab26f4f68e0e26f0bb7960be334d5b520ea452"
             ]
             .iter()
@@ -53,22 +85,9 @@ fn verify_rust() {
         "use the pinned Rust toolchain from tools/env.ps1"
     );
     let flags = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
-    let mut parts = flags.split('\x1f');
-    let mut self_contained = None;
-    while let Some(arg) = parts.next() {
-        let setting = if arg == "-C" {
-            parts.next()
-        } else {
-            arg.strip_prefix("-C")
-        };
-        if let Some(value) = setting.and_then(|s| s.strip_prefix("link-self-contained=")) {
-            self_contained = Some(value);
-        }
-    }
-    assert_eq!(
-        self_contained,
-        Some("yes"),
-        "use the link settings from tools/env.ps1"
+    assert!(
+        flags.split('\x1f').any(|s| s == "control-flow-guard=yes"),
+        "use tools/env.ps1"
     );
 }
 
@@ -113,7 +132,7 @@ fn pin_archive(source: &Path, dest: &Path, expected: &str) {
 fn main() {
     assert_eq!(
         env::var("TARGET").unwrap(),
-        "x86_64-pc-windows-gnu",
+        "x86_64-pc-windows-gnullvm",
         "see the Windows x64 build instructions in README.md"
     );
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
@@ -138,46 +157,66 @@ fn main() {
     );
 
     pin_archive(
-        &sodium.join("lib/libsodium.a"),
+        &root.join("provider-ssp-cfg/libsodium.a"),
         &out.join("librspa_sodium_1022.a"),
-        "5e5efcbf20369a1b65db07ec90a83e3e728b9059d5384d267ef770ac44ddedad",
+        "703c380fa91b05f49c914ea2bb37614859ce97d3a535765f0e6a7dba645fde98",
     );
     pin_archive(
         &gnat.join("lib/gcc/x86_64-w64-mingw32/15.2.0/adalib/libgnat.a"),
         &out.join("librspa_gnat.a"),
         "aebc8f805d705c3dab04bcc8e713a86cb593b138548df5916709864519942855",
     );
-    pin_archive(
-        &gnat.join("lib/libssp.a"),
-        &out.join("librspa_ssp.a"),
-        "da826d42e3ce0928ad7bf2e362999c61c50647cdba05a9192ff2e20dd4c1c028",
-    );
 
-    let inherited = env::var_os("PATH").unwrap_or_default();
-    let tool_path = [gnat.join("bin"), root.join("gprbuild-25/bin")];
-    let path = env::join_paths(tool_path.into_iter().chain(env::split_paths(&inherited)))
-        .expect("construct native tool search path");
-    let status = Command::new(gprbuild)
+    let checkout = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let remap = format!("-ffile-prefix-map={}=/rspa", checkout.display());
+    let status = native_command(&gprbuild, &root, &out)
         .args(["-f", "-p", "-P", "ada/rspa.gpr"])
-        .env("PATH", path)
+        .args(["-cargs:Ada", &remap, "-cargs:C", &remap])
+        .env(
+            "RSPA_CC",
+            root.join("llvm-ucrt-20261202/bin/x86_64-w64-mingw32-clang.exe"),
+        )
+        .env("RSPA_C_PROFILE", "guarded")
         .env("RSPA_SODIUM_INCLUDE", sodium.join("include"))
         .env("RSPA_ADA_OBJ", out.join("obj"))
         .env("RSPA_ADA_LIB", out.join("lib"))
         .status()
         .expect("run GPRbuild");
     assert!(status.success(), "native library build failed");
+    // GPRbuild stores the object directory and GNAT search path in the binder's
+    // .GPR.linker_options section for other GPR consumers. Cargo supplies the
+    // native link inputs explicitly. Remove just this build-path metadata.
+    let binder = "b__rspa_native.o";
+    let bin = root.join("llvm-ucrt-20261202/bin");
+    let scrub = native_command(&bin.join("llvm-objcopy.exe"), &root, &out)
+        .arg("--remove-section=.GPR.linker_options")
+        .arg(out.join("obj").join(binder))
+        .arg(out.join(binder))
+        .status()
+        .expect("remove GPR consumer metadata");
+    assert!(scrub.success(), "could not normalize GNAT binder object");
+    let archive = native_command(&bin.join("llvm-ar.exe"), &root, &out)
+        .arg("rD")
+        .arg(out.join("lib/librspa_native.a"))
+        .arg(out.join(binder))
+        .status()
+        .expect("replace binder in native archive");
+    assert!(archive.success(), "could not update native archive");
     println!(
         "cargo:rustc-link-search=native={}",
         out.join("lib").display()
     );
     println!("cargo:rustc-link-search=native={}", out.display());
-    for lib in ["rspa_native", "rspa_sodium_1022", "rspa_gnat", "rspa_ssp"] {
+    for lib in ["rspa_native", "rspa_sodium_1022", "rspa_gnat"] {
         println!("cargo:rustc-link-lib=static={lib}");
     }
     println!("cargo:rustc-link-lib=advapi32");
     println!("cargo:rustc-link-lib=bcrypt");
+    if env::var_os("CARGO_FEATURE_CLI").is_none() {
+        return;
+    }
     let resource = out.join("rspa-file-manifest.o");
-    let status = Command::new(gnat.join("bin/windres.exe"))
+    let status = native_command(&gnat.join("bin/windres.exe"), &root, &out)
         .current_dir("native")
         .arg("--preprocessor")
         .arg(gnat.join("bin/gcc.exe"))
@@ -198,4 +237,9 @@ fn main() {
         .expect("compile CLI manifest");
     assert!(status.success(), "CLI manifest build failed");
     println!("cargo:rustc-link-arg-bin=rspa-file={}", resource.display());
+    println!("cargo:rustc-link-arg-bin=rspa-file=-Xlinker");
+    println!(
+        "cargo:rustc-link-arg-bin=rspa-file=-Map={}",
+        out.join("rspa-file.map").display()
+    );
 }

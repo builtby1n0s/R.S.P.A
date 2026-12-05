@@ -1,0 +1,16 @@
+project Probe is
+   for Source_Dirs use (".");
+   for Languages use ("Ada", "C");
+   for Main use ("probe.adb");
+   for Object_Dir use "obj";
+   for Exec_Dir use ".";
+   package Compiler is
+      Flags := ("-gnat2022", "-gnato", "-O2", "-fstack-protector-strong");
+      for Default_Switches ("Ada") use Flags;
+      for Local_Configuration_Pragmas use "runtime.adc";
+   end Compiler;
+   package Linker is
+      for Default_Switches ("Ada") use ("-Wl,--wrap=crypto_aead_xchacha20poly1305_ietf_encrypt",
+        external ("RSPA_SODIUM"), "-ladvapi32", "-lntdll", "-lssp");
+   end Linker;
+end Probe;

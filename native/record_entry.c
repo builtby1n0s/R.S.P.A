@@ -6,9 +6,8 @@
 #include <sodium.h>
 #include <string.h>
 
-/* libssp's default-priority constructor leaves a preinitialized guard alone.
- * Seed the same GCC ABI slot first, before any RSPA operation. This bootstrap
- * itself must never save/check the slot while changing it. */
+/* Initialize the shared Windows stack-protector guard before any RSPA key
+ * operation. This bootstrap cannot save/check the slot while changing it. */
 extern uintptr_t __stack_chk_guard;
 static const uintptr_t terminator_guard = UINT64_C(0xff0a000000000000);
 
@@ -84,4 +83,65 @@ int rspa_seal_record(const void *enc, const void *mac, const void *nonce, const 
 {
     if (rspa_initialize() != 0) return -2;
     return rspa_ada_seal_record(enc, mac, nonce, ad, ad_len, message, message_len, dest, dest_cap, written);
+}
+
+/* Internal Rust stream bridge. Reject numerically invalid ranges before Ada
+ * overlays a foreign address. Direct native callers still own pointer validity. */
+extern void rspa_ada_stream_reset(void *);
+extern uint32_t rspa_ada_stream_advance(uint32_t, void *, const void *, uint32_t);
+extern int rspa_ada_stream_can_read(uint32_t, uint32_t);
+extern uint32_t rspa_ada_stream_failure(uint32_t, uint32_t);
+extern int rspa_ada_stream_finish(uint32_t);
+extern uint32_t rspa_ada_stream_inspect(uint32_t, uint32_t, const void *, uint32_t, uint32_t *);
+extern int rspa_ada_stream_encode(const void *, uint32_t, uint32_t, void *, uint32_t);
+
+static int stream_range(const void *ptr, size_t size)
+{
+    return !size || (ptr && (uintptr_t)ptr <= UINTPTR_MAX - size);
+}
+
+static int stream_disjoint(const void *a, size_t n, const void *b, size_t m)
+{
+    uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
+    return stream_range(a, n) && stream_range(b, m) &&
+        (!n || !m || (x <= y ? n <= y-x : m <= x-y));
+}
+
+void rspa_stream_reset(void *chain)
+{
+    if (stream_range(chain, 40) && rspa_initialize() == 0) rspa_ada_stream_reset(chain);
+}
+
+uint32_t rspa_stream_advance(uint32_t index, void *chain, const void *wire, uint32_t n)
+{
+    if (!stream_disjoint(chain, 40, wire, n) || rspa_initialize()) return UINT32_MAX;
+    return rspa_ada_stream_advance(index, chain, wire, n);
+}
+
+int rspa_stream_can_read(uint32_t state, uint32_t index)
+{
+    return !rspa_initialize() && rspa_ada_stream_can_read(state, index);
+}
+
+uint32_t rspa_stream_failure(uint32_t state, uint32_t retryable)
+{
+    return rspa_initialize() ? 2 : rspa_ada_stream_failure(state, retryable);
+}
+
+int rspa_stream_finish(uint32_t state)
+{
+    return !rspa_initialize() && rspa_ada_stream_finish(state);
+}
+
+uint32_t rspa_stream_inspect(uint32_t state, uint32_t index, const void *data, uint32_t n, uint32_t *used)
+{
+    if ((uintptr_t)used % _Alignof(uint32_t) || !stream_disjoint(used, sizeof *used, data, n) ||
+        rspa_initialize()) return 2;
+    return rspa_ada_stream_inspect(state, index, data, n, used);
+}
+
+int rspa_stream_encode(const void *data, uint32_t n, uint32_t final, void *out, uint32_t cap)
+{
+    if (!stream_disjoint(data, n, out, cap) || rspa_initialize()) return -1;
+    return rspa_ada_stream_encode(data, n, final, out, cap);
 }

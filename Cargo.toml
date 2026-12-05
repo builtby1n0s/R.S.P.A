@@ -6,6 +6,58 @@ license = "Apache-2.0"
 description = "Rust/SPARK prototype of authenticated record format 0x03"
 links = "rspa_native"
 
+[features]
+default = ["cli"]
+stream = []
+file = ["stream"]
+dpapi = ["file"]
+password = ["file"]
+# The private identity format uses Windows DPAPI.
+kem = ["dpapi"]
+cli = ["file", "dpapi", "password", "kem"]
+c-abi = []
+
+[[bin]]
+name = "rspa-file"
+path = "src/bin/rspa-file.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "file_cli"
+required-features = ["cli"]
+
+[[test]]
+name = "paper_cli"
+required-features = ["cli"]
+
+[[test]]
+name = "pillar_cli"
+required-features = ["cli"]
+
+[[test]]
+name = "workflows_cli"
+required-features = ["cli"]
+
+[[test]]
+name = "windows_host"
+required-features = ["cli"]
+
+[[test]]
+name = "durable_usage"
+required-features = ["file"]
+
+[[test]]
+name = "seek"
+required-features = ["dpapi"]
+
+[[test]]
+name = "stream"
+required-features = ["stream"]
+
+[[bench]]
+name = "tag_positions"
+harness = false
+
 [profile.release]
 strip = "symbols"
 panic = "abort"

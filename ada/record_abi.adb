@@ -2,6 +2,7 @@ with RSPA_Format; use RSPA_Format;
 with Records;
 with Sodium_Provider;
 with System.Storage_Elements;
+with Memory_Extents; use Memory_Extents;
 
 package body Record_ABI is
    use type System.Address, Size, Status, Byte;
@@ -12,30 +13,10 @@ package body Record_ABI is
                               "unexpected buffer or size_t representation");
    procedure Abort_Process with Import, Convention => C, External_Name => "abort", No_Return;
 
-   type Region is record
-      Base : Ptr;
-      Count : Size;
-   end record;
-   type Regions is array (Positive range <>) of Region;
-
-   function Missing (Address : Ptr; Count : Size) return Boolean is
-     (Count /= 0 and then Address = System.Null_Address);
-
-   function Overlap (A, B : Region) return Boolean is
-      X : constant Integer_Address := To_Integer (A.Base);
-      Y : constant Integer_Address := To_Integer (B.Base);
-   begin
-      if A.Count = 0 or else B.Count = 0 or else X = 0 or else Y = 0 then
-         return False;
-      elsif X <= Y then
-         return Size (Y - X) < A.Count;
-      else
-         return Size (X - Y) < B.Count;
-      end if;
-   end Overlap;
-
-   function Disjoint_From (R : Region; Others_Used : Regions) return Boolean is
-     (for all B of Others_Used => not Overlap (R, B));
+   function Span (Base : Ptr; Count : Size) return Region is
+     ((Size (To_Integer (Base)), Count));
+   function Count_Region (Written : access Size) return Region is
+     (Span ((if Written = null then System.Null_Address else Written.all'Address), Size'Size / 8));
 
    --  Even a zero-length foreign view has a live backing address. GCC may
    --  lower an empty array operation to a call of the C memory routines.
@@ -46,10 +27,7 @@ package body Record_ABI is
      return Status is
       Empty : aliased Byte := 0;
    begin
-      if MAC = System.Null_Address or else Wire = System.Null_Address
-        or else Wire_Len not in Size (Record_Size'First) .. Size (Record_Size'Last)
-        or else AD_Len > Max_AAD or else Missing (AD, AD_Len)
-      then
+      if not Outer_Inputs (Span (MAC, Key'Length), Span (AD, AD_Len), Span (Wire, Wire_Len)) then
          return -1;
       end if;
       declare
@@ -75,22 +53,17 @@ package body Record_ABI is
       Empty : aliased Byte := 0;
    begin
       declare
-         Inputs : constant Regions := ((Enc, Key'Length), (MAC, Key'Length),
-                                       (AD, AD_Len), (Wire, Wire_Len));
+         Inputs : constant Regions := (Span (Enc, Key'Length), Span (MAC, Key'Length),
+                                       Span (AD, AD_Len), Span (Wire, Wire_Len));
       begin
-         if Work_Len > Max_Text or else Missing (Work, Work_Len)
-           or else not Disjoint_From ((Work, Work_Len), Inputs)
-         then
+         if not Scratch_Writable (Span (Work, Work_Len), Inputs, Empty_Region, Empty_Region) then
             return -1;
          end if;
          declare
             W : Bytes (1 .. Natural (Work_Len)) with Import,
               Address => View_Address (Work, Work_Len, Empty'Address);
          begin
-            if Enc = System.Null_Address or else MAC = System.Null_Address
-              or else Missing (AD, AD_Len) or else AD_Len > Max_AAD
-              or else Wire = System.Null_Address or else Wire_Len /= Work_Len + Overhead
-            then
+            if not Open_Inputs (Inputs, AD_Len, Wire_Len) or else not Exact_Size (Work_Len, Wire_Len) then
                Sodium_Provider.Erase (W);
                return -1;
             end if;
@@ -120,20 +93,14 @@ package body Record_ABI is
       Empty : aliased Byte := 0;
    begin
       declare
-         Inputs : constant Regions := ((Enc, Key'Length), (MAC, Key'Length),
-                                       (AD, AD_Len), (Wire, Wire_Len));
-         Work : constant Region := (Scratch, Scratch_Cap);
-         Output : constant Region := (Dest, Dest_Cap);
-         Cap : constant Size := Size'Min (Dest_Cap, Max_Text);
-         Has_Count : constant Boolean := Written /= null;
-         Count_View : constant Region :=
-           ((if Has_Count then Written.all'Address else System.Null_Address), Size'Size / 8);
-         Wipeable : constant Boolean := Scratch_Cap <= Max_Text
-           and then not Missing (Scratch, Scratch_Cap)
-           and then Disjoint_From (Work, Inputs) and then not Overlap (Work, Output)
-           and then not Overlap (Work, Count_View);
-         Count_OK : constant Boolean := Has_Count and then Disjoint_From (Count_View, Inputs)
-           and then not Overlap (Count_View, Work) and then not Overlap (Count_View, Output);
+         Inputs : constant Regions := (Span (Enc, Key'Length), Span (MAC, Key'Length),
+                                       Span (AD, AD_Len), Span (Wire, Wire_Len));
+         Work : constant Region := Span (Scratch, Scratch_Cap);
+         Output : constant Region := Span (Dest, Dest_Cap);
+         Cap : constant Size := Size (Capacity (Dest_Cap, Max_Text));
+         Count_View : constant Region := Count_Region (Written);
+         Wipeable : constant Boolean := Scratch_Writable (Work, Inputs, Output, Count_View);
+         Count_OK : constant Boolean := Count_Writable (Count_View, Inputs, Output, Work);
       begin
          if Count_OK then
             Written.all := 0;
@@ -146,10 +113,7 @@ package body Record_ABI is
               Address => View_Address (Scratch, Scratch_Cap, Empty'Address);
          begin
             if not Count_OK or else not Disjoint_From (Output, Inputs)
-              or else Enc = System.Null_Address or else MAC = System.Null_Address
-              or else AD_Len > Max_AAD or else Wire_Len > Size (Record_Size'Last)
-              or else Missing (AD, AD_Len) or else Missing (Wire, Wire_Len)
-              or else Missing (Dest, Cap)
+              or else not Open_Inputs (Inputs, AD_Len, Wire_Len) or else not Output_Fits (Output, Max_Text)
             then
                Sodium_Provider.Erase (W);
                return -1;
@@ -182,26 +146,21 @@ package body Record_ABI is
       Empty : aliased Byte := 0;
    begin
       declare
-         Inputs : constant Regions := ((Enc, Key'Length), (MAC, Key'Length), (IV, Nonce'Length),
-                                       (AD, AD_Len), (Message, Message_Len));
-         Output : constant Region := (Dest, Dest_Cap);
-         Cap : constant Size := Size'Min (Dest_Cap, Size (Record_Size'Last));
+         Inputs : constant Regions := (Span (Enc, Key'Length), Span (MAC, Key'Length), Span (IV, Nonce'Length),
+                                       Span (AD, AD_Len), Span (Message, Message_Len));
+         Output : constant Region := Span (Dest, Dest_Cap);
+         Cap : constant Size := Size (Capacity (Dest_Cap, Record_Size'Last));
       begin
-         if Written = null or else not Disjoint_From ((Written.all'Address, Size'Size / 8), Inputs)
-           or else Overlap ((Written.all'Address, Size'Size / 8), Output)
-         then
+         if not Count_Writable (Count_Region (Written), Inputs, Output) then
             return -1;
          end if;
          Written.all := 0;
          --  Only a bounded, disjoint output descriptor can be wiped safely.
-         if not Disjoint_From (Output, Inputs) or else Missing (Dest, Cap)
+         if not Disjoint_From (Output, Inputs) or else not Output_Fits (Output, Record_Size'Last)
          then
             return -1;
          end if;
-         if Enc = System.Null_Address or else MAC = System.Null_Address or else IV = System.Null_Address
-           or else AD_Len > Max_AAD or else Message_Len > Max_Text
-           or else Missing (AD, AD_Len) or else Missing (Message, Message_Len)
-         then
+         if not Seal_Inputs (Inputs, AD_Len, Message_Len) then
             declare
                D : Bytes (1 .. Natural (Cap)) with Import,
                  Address => View_Address (Dest, Cap, Empty'Address);

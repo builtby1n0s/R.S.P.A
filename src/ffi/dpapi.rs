@@ -2,8 +2,9 @@
 use super::{Locked, c_void, sodium_memzero};
 use std::{io, ptr, slice};
 
-pub(crate) const MAGIC: &[u8; 8] = b"RSPKEY01";
-pub(crate) const MAX_FILE: usize = 16 * 1024;
+pub(crate) const MAGIC: &[u8; 8] = b"RSPKEY03";
+const LEGACY: &[u8; 8] = b"RSPKEY01";
+pub(crate) use crate::file::MAX_KEY_ENVELOPE as MAX_FILE;
 const NO_UI: u32 = 1;
 
 #[repr(C)]
@@ -55,7 +56,7 @@ impl Drop for OwnedBlob {
     }
 }
 
-fn transform(bytes: &[u8], protect: bool) -> io::Result<OwnedBlob> {
+fn transform(bytes: &[u8], protect: bool, entropy: Option<&[u8]>) -> io::Result<OwnedBlob> {
     let input = Blob {
         size: bytes.len().try_into().map_err(io::Error::other)?,
         data: bytes.as_ptr().cast_mut(),
@@ -64,6 +65,11 @@ fn transform(bytes: &[u8], protect: bool) -> io::Result<OwnedBlob> {
         size: 0,
         data: ptr::null_mut(),
     };
+    let additional = entropy.map(|data| Blob {
+        size: data.len().try_into().expect("bounded DPAPI context"),
+        data: data.as_ptr().cast_mut(),
+    });
+    let entropy_ptr = additional.as_ref().map_or(ptr::null(), ptr::from_ref);
     // SAFETY: DPAPI reads the input and writes into a separate output blob.
     // No machine-scope flag is set. Windows uses the current user's credentials.
     let rc = unsafe {
@@ -71,7 +77,7 @@ fn transform(bytes: &[u8], protect: bool) -> io::Result<OwnedBlob> {
             CryptProtectData(
                 &input,
                 ptr::null(),
-                ptr::null(),
+                entropy_ptr,
                 ptr::null_mut(),
                 ptr::null(),
                 NO_UI,
@@ -81,7 +87,7 @@ fn transform(bytes: &[u8], protect: bool) -> io::Result<OwnedBlob> {
             CryptUnprotectData(
                 &input,
                 ptr::null_mut(),
-                ptr::null(),
+                entropy_ptr,
                 ptr::null_mut(),
                 ptr::null(),
                 NO_UI,
@@ -98,26 +104,57 @@ fn transform(bytes: &[u8], protect: bool) -> io::Result<OwnedBlob> {
     Ok(OwnedBlob(output))
 }
 
-pub(crate) fn wrap(master: &[u8; 32]) -> io::Result<Vec<u8>> {
-    let blob = transform(master, true)?;
+pub(crate) fn protect(master: &[u8; 32], entropy: Option<&[u8]>) -> io::Result<Vec<u8>> {
+    let blob = transform(master, true, entropy)?;
     if blob.bytes().is_empty() || blob.bytes().len() > MAX_FILE - MAGIC.len() {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut envelope = Vec::with_capacity(MAGIC.len() + blob.bytes().len());
-    envelope.extend_from_slice(MAGIC);
-    envelope.extend_from_slice(blob.bytes());
-    Ok(envelope)
+    Ok(blob.bytes().to_vec())
+}
+
+pub(crate) fn wrap(master: &[u8; 32]) -> io::Result<Vec<u8>> {
+    wrap_for(master, MAGIC)
+}
+
+pub(crate) fn wrap_for(master: &[u8; 32], purpose: &[u8; 8]) -> io::Result<Vec<u8>> {
+    Ok([purpose.as_slice(), &protect(master, Some(purpose))?].concat())
+}
+
+pub(crate) fn unwrap_for(envelope: &[u8], purpose: &[u8; 8]) -> io::Result<Locked> {
+    let blob = envelope
+        .strip_prefix(purpose.as_slice())
+        .filter(|b| !b.is_empty() && envelope.len() <= MAX_FILE)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    unprotect(blob, Some(purpose))
+}
+
+pub(crate) fn unwrap_legacy(envelope: &[u8]) -> io::Result<Locked> {
+    let blob = envelope
+        .strip_prefix(LEGACY.as_slice())
+        .filter(|b| !b.is_empty() && envelope.len() <= MAX_FILE)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    unprotect(blob, None)
 }
 
 pub(crate) fn unwrap(envelope: &[u8]) -> io::Result<Locked> {
-    let blob = envelope
-        .strip_prefix(MAGIC)
-        .filter(|b| !b.is_empty() && envelope.len() <= MAX_FILE)
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "invalid recovery key envelope")
-        })?;
+    if envelope.starts_with(LEGACY) {
+        unwrap_legacy(envelope)
+    } else {
+        unwrap_for(envelope, MAGIC)
+    }
+}
+
+pub(crate) fn identity(envelope: &[u8], current: &[u8; 8], old: &[u8; 8]) -> io::Result<Locked> {
+    if let Some(blob) = envelope.strip_prefix(old.as_slice()) {
+        unwrap_legacy(blob)
+    } else {
+        unwrap_for(envelope, current)
+    }
+}
+
+pub(crate) fn unprotect(blob: &[u8], entropy: Option<&[u8]>) -> io::Result<Locked> {
     let mut key = Locked::zeroed(32).map_err(io::Error::other)?;
-    let clear = transform(blob, false)?;
+    let clear = transform(blob, false, entropy)?;
     if clear.bytes().len() != key.len() {
         return Err(io::ErrorKind::InvalidData.into());
     }

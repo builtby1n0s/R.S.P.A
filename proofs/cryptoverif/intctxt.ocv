@@ -1,0 +1,47 @@
+(* The header03 and nonce04 constructors denote the uniquely parsed length-prefixed
+   inputs, with the format byte 03 and RSPNON04 domain fixed respectively.
+   combined denotes ciphertext followed by the final 16 AEAD tag bytes.
+   A wire contains 03, its nonce, its combined result, and its 32-byte HMAC.
+   The three distinct labels encode context RSPKAE03 with IDs 1, 2 and 3. *)
+type key [fixed,large].
+type nonce [fixed,large].
+type outer [fixed,large].
+type label.
+type slot [fixed].
+type combined.
+const id1:label. const id2:label. const id3:label.
+type header_bytes. type mac_bytes.
+fun header03(nonce,bitstring):header_bytes [data].
+type nonce_bytes.
+fun nonce04(slot,nonce,bitstring,bitstring):nonce_bytes [data].
+fun mac_frame(header_bytes,combined):mac_bytes [data].
+proba Pkdf. proba Pmac.
+expand PRF(key,label,key,kdf,Pkdf).
+fun derive_nonce(key,nonce_bytes):nonce.
+expand SUF_CMA_det_mac(key,mac_bytes,outer,hmac,check_mac,Pmac).
+expand AEAD_nonce_no_assumption(key,bitstring,combined,header_bytes,nonce,xchacha,open_aead,inject).
+param Qe, Qd.
+table issued(nonce,bitstring,combined,outer).
+event forgery.
+query event(forgery) ==> false.
+
+process
+  Init() :=
+    master <-R key;
+    ke <- kdf(master,id1); km <- kdf(master,id2); kn <- kdf(master,id3);
+    return();
+    ((foreach i <= Qe do Seal(s:slot,a:bitstring,m:bitstring) :=
+         r <-R nonce;
+         n <- derive_nonce(kn,nonce04(s,r,a,m));
+         h <- header03(n,a);
+         c <- xchacha(m,h,ke,n);
+         t <- hmac(mac_frame(h,c),km);
+         insert issued(n,a,c,t);
+         return(n,c,t)
+     ) | (foreach j <= Qd do Open(nd:nonce,ad:bitstring,cd:combined,td:outer) :=
+         get issued(=nd,=ad,=cd,=td) in return(bottom) else
+           hd <- header03(nd,ad);
+           if check_mac(mac_frame(hd,cd),km,td) then
+             let inject(clear) = open_aead(cd,hd,ke,nd) in
+             event forgery; return(inject(clear)) else return(bottom)
+           else return(bottom)))

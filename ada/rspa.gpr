@@ -5,12 +5,24 @@ library project RSPA is
    for Library_Dir use external ("RSPA_ADA_LIB", "lib");
    for Library_Name use "rspa_native";
    for Library_Kind use "static";
-   for Library_Interface use ("Record_ABI");
+   for Library_Interface use ("Record_ABI", "Stream_ABI", "RSPA_Format", "Stream_Frames");
    for Library_Auto_Init use "false";
+   -- Preserve COFF symbol indices in each compiler's CFG metadata until LLD.
+   for Library_Partial_Linker use ();
+   type C_Profile is ("proof", "guarded");
+   Profile : C_Profile := external ("RSPA_C_PROFILE", "proof");
    package Compiler is
+      C_Flags := ("-O2", "-fstack-protector-strong", "-DSODIUM_STATIC",
+                  "-I" & external ("RSPA_SODIUM_INCLUDE"));
+      case Profile is
+         when "guarded" =>
+            for Driver ("C") use external ("RSPA_CC");
+            for Include_Switches ("C") use ("-I");
+            for Default_Switches ("C") use C_Flags & ("-mguard=cf");
+         when "proof" =>
+            for Default_Switches ("C") use C_Flags;
+      end case;
       for Default_Switches ("Ada") use ("-gnat2022", "-gnato", "-O2", "-fstack-protector-strong");
-      for Default_Switches ("C") use ("-O2", "-fstack-protector-strong", "-DSODIUM_STATIC",
-                                      "-I" & external ("RSPA_SODIUM_INCLUDE"));
       for Local_Configuration_Pragmas use "runtime.adc";
    end Compiler;
 end RSPA;

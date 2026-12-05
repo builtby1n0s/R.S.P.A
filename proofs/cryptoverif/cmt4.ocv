@@ -1,0 +1,43 @@
+(* One submitted collision suffices in the CMT-4 game. Both candidate
+   openings use the same wire, hence its transmitted nonce and combined
+   ciphertext are shared. KDF projections refer to RSPKAE03 / IDs 1 and 2.
+   A combined value is ciphertext || its fixed-width 16-byte tag. *)
+type key [fixed, large].
+type nonce [fixed, large].
+type outer [fixed, large].
+type combined.
+type header_bytes. type mac_bytes.
+fun header03(nonce,bitstring):header_bytes [data].
+fun mac_frame(header_bytes,combined):mac_bytes [data].
+fun kdf1(key):key.
+proba Pkdf2collision. proba Psha512collision. proba Ptruncatedcollision.
+expand FixedCollisionResistant_hash_1(key,key,kdf2,Pkdf2collision).
+(* K0 is the 32-byte key followed by 96 zero bytes. xor_ipad(K)
+   denotes K0 XOR 128 copies of 0x36, xor_opad(K) uses 0x5c. Reversing
+   the xor recovers K0, so both fixed-length encodings are injective.
+   The SHA-512 input constructors concatenate the 128-byte prefix and
+   its suffix. SHA-512 itself handles its standard message padding. *)
+type inner_block [fixed]. type outer_block [fixed].
+type sha_inner_input. type sha_outer_input.
+type digest512 [fixed,large].
+fun xor_ipad(key):inner_block [data].
+fun xor_opad(key):outer_block [data].
+fun inner_bytes(inner_block,mac_bytes):sha_inner_input [data].
+fun outer_bytes(outer_block,digest512):sha_outer_input [data].
+expand FixedCollisionResistant_hash_1(sha_inner_input,digest512,sha512,Psha512collision).
+expand FixedCollisionResistant_hash_1(sha_outer_input,outer,first32_sha512,Ptruncatedcollision).
+letfun hmac(k:key, m:mac_bytes) =
+   first32_sha512(outer_bytes(xor_opad(k),sha512(inner_bytes(xor_ipad(k),m)))).
+expand AEAD_nonce_no_assumption(key,bitstring,combined,header_bytes,nonce,enc,dec,inject).
+event double_open.
+query event(double_open) ==> false.
+
+process
+  Collision(k:key,l:key,n:nonce,a:bitstring,b:bitstring,c:combined,t:outer) :=
+    let h = header03(n,a) in
+    let g = header03(n,b) in
+    if hmac(kdf2(k),mac_frame(h,c)) = t &&
+       hmac(kdf2(l),mac_frame(g,c)) = t then
+      let inject(p) = dec(c,h,kdf1(k),n) in
+      let inject(q) = dec(c,g,kdf1(l),n) in
+      if k <> l || a <> b || p <> q then event double_open

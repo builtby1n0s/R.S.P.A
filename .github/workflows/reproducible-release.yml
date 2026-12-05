@@ -1,0 +1,41 @@
+name: Compare clean Windows release builds
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        worker: [a, b]
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install pinned tools
+        shell: powershell
+        run: |
+          rustup toolchain install 1.97.1-x86_64-pc-windows-gnullvm --profile minimal --no-self-update
+          if ($LASTEXITCODE) { throw 'Rust install failed' }
+          ./tools/setup.ps1 -BuildOnly
+      - name: Build and inspect
+        shell: powershell
+        run: ./tools/release-build.ps1 -Destination "$env:RUNNER_TEMP/build-${{ matrix.worker }}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: build-${{ matrix.worker }}
+          path: ${{ runner.temp }}/build-${{ matrix.worker }}/
+          if-no-files-found: error
+  compare:
+    needs: build
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          path: ${{ runner.temp }}/builds
+      - shell: powershell
+        run: ./tools/compare-builds.ps1 -First "$env:RUNNER_TEMP/builds/build-a" -Second "$env:RUNNER_TEMP/builds/build-b"

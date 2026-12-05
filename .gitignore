@@ -1,0 +1,6 @@
+/target/
+/ada/obj/
+/ada/lib/
+*.rspa.key
+/ada/gnatprove/
+__pycache__/

@@ -8,24 +8,50 @@ use std::{
     ptr::NonNull,
 };
 
+#[cfg(feature = "cli")]
+pub(crate) mod archive_io;
+mod arena;
+#[cfg(feature = "c-abi")]
+mod c_api;
+#[cfg(feature = "dpapi")]
 pub(super) mod dpapi;
+#[cfg(feature = "file")]
+pub(crate) mod envelope_hash;
+#[cfg(feature = "password")]
+pub(super) mod portable;
+#[cfg(feature = "file")]
+pub(crate) mod sign;
+#[cfg(feature = "stream")]
+pub(crate) mod stream;
+#[cfg(test)]
+mod tests;
+#[cfg(feature = "file")]
+pub(crate) mod tpm;
+#[cfg(feature = "kem")]
+pub(crate) mod xwing;
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn WerRegisterExcludedMemoryBlock(p: *const c_void, size: u32) -> i32;
-    fn WerUnregisterExcludedMemoryBlock(p: *const c_void) -> i32;
+// Tests with substantial guarded allocations need their own Windows working
+// set. Keep the normal allocation and WER checks active in the child.
+#[cfg(test)]
+pub(crate) fn run_in_own_test_process() -> bool {
+    const CHILD: &str = "RSPA_LOCKED_MEMORY_TEST";
+    let thread = std::thread::current();
+    let test = thread.name().expect("named Cargo test thread");
+    if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(test)) {
+        return true;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env(CHILD, test)
+        .status()
+        .unwrap();
+    assert!(status.success(), "isolated {test} failed: {status}");
+    false
 }
 
 unsafe extern "C" {
     fn rspa_initialize() -> c_int;
-    fn sodium_mprotect_readonly(p: *mut c_void) -> c_int;
-    fn sodium_mprotect_readwrite(p: *mut c_void) -> c_int;
-    fn sodium_memzero(p: *mut c_void, n: usize);
-    fn sodium_malloc(n: usize) -> *mut c_void;
-    fn sodium_free(p: *mut c_void);
-    fn sodium_mlock(p: *mut c_void, n: usize) -> c_int;
-    fn randombytes_buf(p: *mut c_void, n: usize);
-    fn crypto_kdf_keygen(key: *mut u8);
+    #[cfg(feature = "file")]
     fn crypto_generichash(
         out: *mut u8,
         outlen: usize,
@@ -34,6 +60,9 @@ unsafe extern "C" {
         key: *const u8,
         keylen: usize,
     ) -> c_int;
+    fn sodium_memzero(p: *mut c_void, n: usize);
+    fn randombytes_buf(p: *mut c_void, n: usize);
+    fn crypto_kdf_keygen(key: *mut u8);
     fn crypto_kdf_derive_from_key(
         out: *mut u8,
         len: usize,
@@ -92,12 +121,17 @@ pub(super) fn initialize() -> Result<(), KeyError> {
         .ok_or(KeyError)
 }
 
-/// Exclusive ownership of a dedicated guarded allocation. Each allocation
-/// has its own pages, so freeing one cannot unlock neighboring secrets.
+/// An exclusive page run inside a locked, WER-excluded slab.
 pub(super) struct Locked {
-    ptr: NonNull<u8>,
+    lease: arena::Lease,
     len: usize,
-    readonly: bool,
+}
+#[cfg(test)]
+thread_local! { static FAIL_NEXT_ALLOCATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; static ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+// Enabled only around synchronous file calls on the measuring test thread.
+#[cfg(test)]
+thread_local! {
+    static WER_SLOTS: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
 }
 // SAFETY: ownership can cross threads. Mutation requires an exclusive borrow.
 unsafe impl Send for Locked {}
@@ -105,35 +139,24 @@ unsafe impl Send for Locked {}
 unsafe impl Sync for Locked {}
 impl Locked {
     pub(super) fn zeroed(len: usize) -> Result<Self, KeyError> {
-        initialize()?;
-        let size = len.max(1);
-        let wer_size = size.try_into().map_err(|_| KeyError)?;
-        // SAFETY: sodium is initialized. The allocation remains exclusively
-        // owned here. Check the page lock before storing any sensitive data.
-        unsafe {
-            let p = NonNull::new(sodium_malloc(size).cast::<u8>()).ok_or(KeyError)?;
-            if sodium_mlock(p.as_ptr().cast(), size) != 0
-                || WerRegisterExcludedMemoryBlock(p.as_ptr().cast(), wer_size) < 0
-            {
-                sodium_free(p.as_ptr().cast());
+        #[cfg(test)]
+        {
+            ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+            if FAIL_NEXT_ALLOCATION.replace(false) {
                 return Err(KeyError);
             }
-            sodium_memzero(p.as_ptr().cast(), size);
-            Ok(Self {
-                ptr: p,
-                len,
-                readonly: false,
-            })
         }
+        initialize()?;
+        Ok(Self {
+            lease: arena::Lease::allocate(len.max(1))?,
+            len,
+        })
     }
     pub(super) fn freeze(mut self) -> Result<ReadOnly, KeyError> {
-        // SAFETY: this is the only owner, with no live references to the pages.
-        if unsafe { sodium_mprotect_readonly(self.ptr.as_ptr().cast()) } != 0 {
-            return Err(KeyError);
-        }
-        self.readonly = true;
+        self.lease.freeze()?;
         Ok(ReadOnly(self))
     }
+    #[cfg(feature = "file")]
     pub(super) fn as_slice(&self) -> &[u8] {
         self
     }
@@ -155,29 +178,15 @@ impl Deref for Locked {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         // SAFETY: the initialized allocation remains live for the borrow.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        unsafe { std::slice::from_raw_parts(self.lease.ptr.as_ptr(), self.len) }
     }
 }
 impl DerefMut for Locked {
     fn deref_mut(&mut self) -> &mut [u8] {
         // SAFETY: this borrow has exclusive access through the owner.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+        unsafe { std::slice::from_raw_parts_mut(self.lease.ptr.as_ptr(), self.len) }
     }
 }
-impl Drop for Locked {
-    fn drop(&mut self) {
-        // SAFETY: free the same guarded pointer once. sodium_free wipes it.
-        unsafe {
-            if self.readonly && sodium_mprotect_readwrite(self.ptr.as_ptr().cast()) != 0 {
-                std::process::abort();
-            }
-            sodium_memzero(self.ptr.as_ptr().cast(), self.len.max(1));
-            WerUnregisterExcludedMemoryBlock(self.ptr.as_ptr().cast());
-            sodium_free(self.ptr.as_ptr().cast());
-        }
-    }
-}
-
 pub(super) fn generate_master() -> Result<Secret, KeyError> {
     let mut key = Locked::zeroed(32)?;
     // SAFETY: the allocation is exactly crypto_kdf_KEYBYTES bytes.
@@ -227,6 +236,29 @@ pub(super) fn key_id(master: &[u8; 32]) -> Result<KeyId, KeyError> {
     if rc == 0 { Ok(id) } else { Err(KeyError) }
 }
 
+#[cfg(feature = "cli")]
+pub(crate) fn wipe_text(text: &mut String) {
+    // SAFETY: zero is valid UTF-8 and the mutable reference excludes observers.
+    erase(unsafe { text.as_mut_vec() });
+}
+
+#[cfg(feature = "cli")]
+pub(crate) fn wipe_wide(text: &mut [u16]) {
+    // SAFETY: the contiguous UTF-16 allocation owns this many writable bytes.
+    unsafe {
+        sodium_memzero(text.as_mut_ptr().cast(), std::mem::size_of_val(text));
+    }
+}
+
+pub(crate) fn equal_secret(a: &[u8], b: &[u8]) -> bool {
+    unsafe extern "C" {
+        fn sodium_memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
+    }
+    // SAFETY: equal public lengths delimit both live slices.
+    a.len() == b.len()
+        && (a.is_empty() || unsafe { sodium_memcmp(a.as_ptr(), b.as_ptr(), a.len()) == 0 })
+}
+
 pub(super) fn erase(bytes: &mut [u8]) {
     if !bytes.is_empty() {
         // SAFETY: this nonempty exclusive slice owns a live writable range.
@@ -235,15 +267,59 @@ pub(super) fn erase(bytes: &mut [u8]) {
 }
 
 pub(super) fn random_nonce() -> [u8; 24] {
-    let mut nonce = [0; 24];
-    // SAFETY: only initialized key handles seal. The array has 24 writable bytes.
-    unsafe { randombytes_buf(nonce.as_mut_ptr().cast(), nonce.len()) };
-    nonce
+    random_array()
 }
 
-// Each field commitment is fixed-width. The final keyed hash also binds the
-// byte order of the fields, the reservation and fresh randomness. Its 24-byte
-// output is an ordinary XChaCha nonce on the wire.
+pub(crate) fn random_fill(bytes: &mut [u8]) {
+    if !bytes.is_empty() {
+        // SAFETY: the mutable slice spans the full writable range.
+        unsafe { randombytes_buf(bytes.as_mut_ptr().cast(), bytes.len()) };
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FIXTURE_DRAWS: std::cell::RefCell<Option<std::collections::VecDeque<Vec<u8>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn random_array<const N: usize>() -> [u8; N] {
+    #[cfg(test)]
+    if let Some(draw) = FIXTURE_DRAWS.with_borrow_mut(|queue| {
+        queue
+            .as_mut()
+            .map(|q| q.pop_front().expect("missing vector draw"))
+    }) {
+        return draw.try_into().expect("unexpected vector draw length");
+    }
+    let mut bytes = [0; N];
+    random_fill(&mut bytes);
+    bytes
+}
+
+#[cfg(feature = "file")]
+pub(crate) fn keyed_hash16(key: &Secret, input: &[u8], out: &mut [u8; 16]) -> Result<(), KeyError> {
+    let data = if input.is_empty() {
+        b"\0".as_ptr()
+    } else {
+        input.as_ptr()
+    };
+    // SAFETY: the key owns an initialized provider allocation, the input
+    // spans its advertised bytes, and the 16-byte output is disjoint.
+    let rc = unsafe {
+        crypto_generichash(
+            out.as_mut_ptr(),
+            out.len(),
+            data,
+            input.len() as u64,
+            key.as_key().as_ptr(),
+            32,
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err(KeyError) }
+}
+
+// All fields in the single streaming BLAKE2b transcript have a BE32 length.
 pub(super) fn seal_nonce(
     key: &Secret,
     slot: u64,
@@ -251,40 +327,66 @@ pub(super) fn seal_nonce(
     aad: &[u8],
     message: &[u8],
 ) -> Result<[u8; 24], SealError> {
-    fn hash(key: &Secret, input: &[u8], out: &mut [u8]) -> Result<(), SealError> {
-        // SAFETY: output is distinct from the input and the live 32-byte key.
-        // Supply a real byte address even when the input has length zero.
-        let p = if input.is_empty() {
-            b"\0".as_ptr()
-        } else {
-            input.as_ptr()
-        };
-        let rc = unsafe {
-            crypto_generichash(
-                out.as_mut_ptr(),
-                out.len(),
-                p,
-                input.len() as u64,
-                key.as_key().as_ptr(),
-                32,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(SealError::Provider)
-        }
+    unsafe extern "C" {
+        fn rspa_nonce04(
+            out: *mut u8,
+            key: *const u8,
+            slot: *const u8,
+            random: *const u8,
+            aad: *const u8,
+            aad_len: u32,
+            message: *const u8,
+            message_len: u32,
+        ) -> c_int;
     }
-    let mut frame = [0u8; 104];
-    frame[..8].copy_from_slice(b"RSPNON03");
-    frame[8..16].copy_from_slice(&slot.to_be_bytes());
-    frame[16..40].copy_from_slice(random);
+    let aad_len = aad.len().try_into().map_err(|_| SealError::InputTooLong)?;
+    let msg_len = message
+        .len()
+        .try_into()
+        .map_err(|_| SealError::InputTooLong)?;
     let mut nonce = [0; 24];
-    let rc = hash(key, aad, &mut frame[40..72])
-        .and_then(|_| hash(key, message, &mut frame[72..104]))
-        .and_then(|_| hash(key, &frame, &mut nonce));
-    erase(&mut frame);
-    rc.map(|()| nonce)
+    // SAFETY: live input slices span the specified counts, empty fields are not
+    // dereferenced, and the output is a separate 24-byte allocation.
+    let rc = unsafe {
+        rspa_nonce04(
+            nonce.as_mut_ptr(),
+            key.as_key().as_ptr(),
+            slot.to_be_bytes().as_ptr(),
+            random.as_ptr(),
+            aad.as_ptr(),
+            aad_len,
+            message.as_ptr(),
+            msg_len,
+        )
+    };
+    if rc == 0 {
+        Ok(nonce)
+    } else {
+        Err(SealError::Provider)
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+enum Entry {
+    Outer,
+    Copy,
+    Private,
+    Seal,
+}
+#[cfg(test)]
+thread_local! { static UNAVAILABLE_ENTRY: std::cell::Cell<Option<Entry>> = const { std::cell::Cell::new(None) }; }
+
+// A unit test can inject the documented initialization result before crossing
+// one particular native boundary. Production always invokes the actual entry.
+macro_rules! native_entry {
+    ($entry:ident, $call:expr) => {{
+        #[cfg(test)]
+        let unavailable = UNAVAILABLE_ENTRY.get() == Some(Entry::$entry);
+        #[cfg(not(test))]
+        let unavailable = false;
+        if unavailable { -2 } else { $call }
+    }};
 }
 
 pub(super) fn seal(
@@ -297,7 +399,7 @@ pub(super) fn seal(
     let mut written = 0;
     // SAFETY: the freshly allocated output is disjoint from all inputs. Each
     // pointer is paired with its actual extent or its fixed-size key/nonce type.
-    let rc = unsafe {
+    let rc = native_entry!(Seal, unsafe {
         rspa_seal_record(
             keys.enc.0.as_ptr(),
             keys.mac.0.as_ptr(),
@@ -310,8 +412,10 @@ pub(super) fn seal(
             wire.len(),
             &mut written,
         )
-    };
-    if rc == 0 && written == wire.len() {
+    });
+    if rc == -2 {
+        Err(SealError::ResourcesUnavailable)
+    } else if rc == 0 && written == wire.len() {
         Ok(Record(wire))
     } else {
         Err(SealError::Provider)
@@ -323,92 +427,18 @@ fn disjoint(a: &[u8], b: &[u8]) -> bool {
     a.is_empty() || b.is_empty() || ar.end <= br.start || br.end <= ar.start
 }
 
-#[repr(i32)]
-#[derive(Clone, Copy)]
-pub(super) enum FileMode {
-    Input,
-    Ciphertext,
-    Private,
-}
+#[cfg(feature = "file")]
+mod disk;
+#[cfg(feature = "file")]
+pub(crate) use disk::*;
 
-pub(super) fn open_disk_file(
-    drive: u8,
-    relative: &std::path::Path,
-    mode: FileMode,
-) -> std::io::Result<std::fs::File> {
-    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn QueryDosDeviceW(name: *const u16, target: *mut u16, len: u32) -> u32;
+fn open_status(status: c_int) -> Result<(), OpenError> {
+    match status {
+        0 => Ok(()),
+        -1 => Err(InvalidRecord),
+        -2 => Err(OpenError::ResourcesUnavailable),
+        _ => panic!("invalid record adapter status {status}"),
     }
-    #[link(name = "ntdll")]
-    unsafe extern "C" {
-        fn rspa_open_disk_file(
-            path: *mut u16,
-            bytes: u16,
-            mode: c_int,
-            out: *mut *mut c_void,
-        ) -> u32;
-    }
-    // Query the DOS mapping locally. Accept only numbered kernel disk volumes.
-    let name = [drive as u16, b':' as u16, 0];
-    let mut mapping = [0u16; 1024];
-    // SAFETY: NUL-terminated drive and separate writable mapping buffer.
-    if unsafe { QueryDosDeviceW(name.as_ptr(), mapping.as_mut_ptr(), mapping.len() as u32) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let used = mapping
-        .iter()
-        .position(|&c| c == 0)
-        .ok_or(std::io::ErrorKind::InvalidInput)?;
-    let device =
-        String::from_utf16(&mapping[..used]).map_err(|_| std::io::ErrorKind::InvalidInput)?;
-    let volume = device
-        .strip_prefix(r"\Device\HarddiskVolume")
-        .ok_or(std::io::ErrorKind::InvalidInput)?;
-    if volume.is_empty() || !volume.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    let mut path = mapping[..used].to_vec();
-    for part in relative.components() {
-        let std::path::Component::Normal(name) = part else {
-            return Err(std::io::ErrorKind::InvalidInput.into());
-        };
-        path.push(b'\\' as u16);
-        path.extend(name.encode_wide());
-    }
-    let bytes: u16 = (path.len() * 2)
-        .try_into()
-        .map_err(|_| std::io::ErrorKind::InvalidInput)?;
-    let mut handle = std::ptr::null_mut();
-    // SAFETY: NtCreateFile consumes the counted UTF-16 string synchronously.
-    let code = unsafe { rspa_open_disk_file(path.as_mut_ptr(), bytes, mode as i32, &mut handle) };
-    if code != 0 {
-        return Err(std::io::Error::from_raw_os_error(code as i32));
-    }
-    // SAFETY: success transfers one open synchronous disk-file handle.
-    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
-}
-
-fn disposition(file: &std::fs::File, delete: bool) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    unsafe extern "C" {
-        fn rspa_set_disposition(handle: *mut c_void, delete: c_int) -> u32;
-    }
-    // SAFETY: the borrowed file retains its exclusive open handle.
-    let code = unsafe { rspa_set_disposition(file.as_raw_handle(), i32::from(delete)) };
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::from_raw_os_error(code as i32))
-    }
-}
-
-pub(super) fn publish(file: &std::fs::File) -> std::io::Result<()> {
-    disposition(file, false)
-}
-pub(super) fn discard(file: &std::fs::File) -> std::io::Result<()> {
-    disposition(file, true)
 }
 
 pub(super) fn preflight(
@@ -426,7 +456,7 @@ pub(super) fn preflight(
     }
     // SAFETY: all inputs are immutable and bounded. No plaintext storage is
     // allocated until the outer MAC passes. The proved open checks it again.
-    let rc = unsafe {
+    let rc = native_entry!(Outer, unsafe {
         rspa_check_outer(
             keys.mac.0.as_ptr(),
             aad.as_ptr(),
@@ -434,12 +464,9 @@ pub(super) fn preflight(
             wire.as_ptr(),
             wire.len(),
         )
-    };
-    if rc == 0 {
-        Ok(wire.len() - OVERHEAD)
-    } else {
-        Err(InvalidRecord)
-    }
+    });
+    open_status(rc)?;
+    Ok(wire.len() - OVERHEAD)
 }
 
 pub(super) fn open(
@@ -447,21 +474,27 @@ pub(super) fn open(
     aad: &[u8],
     wire: &[u8],
     output: &mut [u8],
+    workspace: &mut Locked,
 ) -> Result<usize, OpenError> {
     let expected = wire
         .len()
         .checked_sub(OVERHEAD)
-        .filter(|&n| n <= MAX_PLAINTEXT)
+        .filter(|&n| n <= workspace.len() && n <= output.len())
         .ok_or(InvalidRecord)?;
-    let mut scratch = Locked::zeroed(expected).map_err(|_| OpenError::ResourcesUnavailable)?;
-    let capacity = output.len().min(MAX_PLAINTEXT);
+    if aad.len() > MAX_AAD || wire[0] != 3 {
+        return Err(InvalidRecord);
+    }
     // Check the critical SPARK non-aliasing precondition in release builds too.
-    assert!(disjoint(&scratch, output));
+    assert!(disjoint(workspace, output));
+    // Only this prefix may hold plaintext. The native open erases it on every
+    // return after decryption; early errors and the remaining capacity stay zero.
+    let scratch = &mut workspace[..expected];
+    let capacity = output.len().min(MAX_PLAINTEXT);
     let mut written = 0;
-    // SAFETY: fresh scratch, an exclusive destination and shared immutable
+    // SAFETY: exclusive scratch, an exclusive destination and shared immutable
     // inputs are live through this synchronous call. Ada borrows only the
     // declared extents. The scalar count has its own stack slot.
-    let rc = unsafe {
+    let rc = native_entry!(Copy, unsafe {
         rspa_open_record(
             keys.enc.0.as_ptr(),
             keys.mac.0.as_ptr(),
@@ -475,21 +508,16 @@ pub(super) fn open(
             capacity,
             &mut written,
         )
-    };
-    match rc {
-        0 => {
-            assert!(
-                written == expected && written <= capacity,
-                "invalid ABI success count"
-            );
-            Ok(written)
-        }
-        -1 => {
-            assert_eq!(written, 0, "invalid ABI rejection count");
-            Err(InvalidRecord)
-        }
-        _ => panic!("invalid record adapter status {rc}"),
+    });
+    if rc == -1 {
+        assert_eq!(written, 0, "invalid ABI rejection count");
     }
+    open_status(rc)?;
+    assert!(
+        written == expected && written <= capacity,
+        "invalid ABI success count"
+    );
+    Ok(written)
 }
 
 pub(super) fn open_owned(
@@ -501,7 +529,7 @@ pub(super) fn open_owned(
     let mut work = Locked::zeroed(size).map_err(|_| OpenError::ResourcesUnavailable)?;
     // SAFETY: the exact-size guarded allocation is private until both checks
     // succeed. The adapter checks the count before returning status zero.
-    let rc = unsafe {
+    let rc = native_entry!(Private, unsafe {
         rspa_open_private(
             keys.enc.0.as_ptr(),
             keys.mac.0.as_ptr(),
@@ -512,13 +540,9 @@ pub(super) fn open_owned(
             work.as_mut_ptr(),
             size,
         )
-    };
-    match rc {
-        0 => work
-            .freeze()
-            .map(super::Plaintext)
-            .map_err(|_| OpenError::ResourcesUnavailable),
-        -1 => Err(InvalidRecord),
-        _ => panic!("invalid private open status {rc}"),
-    }
+    });
+    open_status(rc)?;
+    work.freeze()
+        .map(super::Plaintext)
+        .map_err(|_| OpenError::ResourcesUnavailable)
 }

@@ -1,0 +1,17 @@
+project Provider_Tests is
+   for Languages use ("Ada", "C");
+   for Source_Dirs use (".", "../../ada", "../../native");
+   for Excluded_Source_Files use ("record_entry.c");
+   Provider_Dir := external ("RSPA_PROVIDER_DIR", "../../target/provider-tests");
+   for Object_Dir use Provider_Dir & "/obj";
+   for Exec_Dir use Provider_Dir;
+   for Main use ("provider_vectors.adb");
+   package Compiler is
+      for Default_Switches ("Ada") use ("-gnat2022", "-gnato", "-O2", "-fstack-protector-strong");
+      for Default_Switches ("C") use ("-O2", "-fstack-protector-strong", "-DSODIUM_STATIC", "-I" & external ("RSPA_SODIUM_INCLUDE"));
+      for Local_Configuration_Pragmas use "../../ada/runtime.adc";
+   end Compiler;
+   package Linker is
+      for Default_Switches ("Ada") use (external ("RSPA_VERIFIED_SODIUM"), "-ladvapi32", "-lntdll", "-lssp");
+   end Linker;
+end Provider_Tests;

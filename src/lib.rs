@@ -11,7 +11,12 @@
 
 #[allow(unsafe_code)]
 mod ffi;
+#[cfg(feature = "file")]
 pub mod file;
+#[cfg(feature = "stream")]
+pub mod stream;
+#[cfg(feature = "file")]
+pub mod usage_store;
 
 use std::{fmt, sync::Arc};
 
@@ -41,13 +46,14 @@ pub enum SealError {
     BudgetUnavailable,
     Store(StoreError),
     Provider,
+    ResourcesUnavailable,
 }
 
 impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::InvalidRecord => "invalid record",
-            Self::ResourcesUnavailable => "guarded memory unavailable",
+            Self::ResourcesUnavailable => "record provider or guarded memory unavailable",
         })
     }
 }
@@ -63,6 +69,7 @@ impl fmt::Display for SealError {
             Self::BudgetUnavailable => "could not reserve a seal for this key",
             Self::Store(e) => return e.fmt(f),
             Self::Provider => "record encryption failed",
+            Self::ResourcesUnavailable => "record provider or guarded memory unavailable",
         })
     }
 }
@@ -122,6 +129,8 @@ pub fn key_id(master: &[u8; 32]) -> Result<KeyId, KeyError> {
 }
 
 /// A durable reservation failure, optionally retaining the underlying cause.
+/// Equality compares the two public categories (unspecified or caused).
+/// Use the standard Error::source method to inspect an individual cause.
 #[derive(Debug)]
 pub struct StoreError {
     cause: Option<Box<dyn std::error::Error + Send + Sync>>,
@@ -140,11 +149,8 @@ impl StoreError {
 }
 impl PartialEq for StoreError {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.cause, &other.cause) {
-            (None, None) => true,
-            (Some(a), Some(b)) => std::ptr::eq(a.as_ref(), b.as_ref()),
-            _ => false,
-        }
+        // Equality describes the error category. Diagnostics are available via source().
+        self.cause.is_some() == other.cause.is_some()
     }
 }
 impl Eq for StoreError {}
@@ -277,9 +283,52 @@ fn seal_with_budget(
     if aad.len() > MAX_AAD || plaintext.len() > MAX_PLAINTEXT {
         return Err(SealError::InputTooLong);
     }
-    let slot = budget.reserve()?;
-    let nonce = ffi::seal_nonce(nonce_key, slot, &ffi::random_nonce(), aad, plaintext)?;
-    ffi::seal(keys, &nonce, aad, plaintext)
+    ReservedSeal::take(budget)?.seal(keys, nonce_key, aad, plaintext)
+}
+
+// One consumed budget slot authorizes one native seal. Only the coordinator
+// borrows the budget. Moving this ticket to a worker cannot duplicate it.
+struct ReservedSeal(u64);
+impl ReservedSeal {
+    fn take(budget: &mut Budget) -> Result<Self, SealError> {
+        budget.reserve().map(Self)
+    }
+    fn seal(
+        self,
+        keys: &Keys,
+        nonce_key: &Secret,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Record, SealError> {
+        let nonce = ffi::seal_nonce(nonce_key, self.0, &ffi::random_nonce(), aad, plaintext)?;
+        ffi::seal(keys, &nonce, aad, plaintext)
+    }
+}
+
+/// Exclusively borrowed, page-locked scratch for repeated caller-buffer opens.
+/// Its capacity stays fixed. Each call clears every byte used for plaintext.
+pub struct OpenWorkspace(ffi::Locked);
+impl OpenWorkspace {
+    pub fn capacity(&self) -> usize {
+        self.0.len()
+    }
+    /// Reserve room for plaintexts up to `capacity` bytes (at most 65,536).
+    pub fn new(capacity: usize) -> Result<Self, OpenError> {
+        if capacity > MAX_PLAINTEXT {
+            return Err(OpenError::InvalidRecord);
+        }
+        ffi::Locked::zeroed(capacity)
+            .map(Self)
+            .map_err(|_| OpenError::ResourcesUnavailable)
+    }
+}
+
+/// Diagnostics based only on publicly visible input dimensions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenArgumentError {
+    AssociatedDataTooLong,
+    InvalidFrame,
+    InsufficientCapacity { required: usize },
 }
 
 pub struct Opener {
@@ -294,6 +343,31 @@ impl Opener {
         })
     }
 
+    /// Check public record dimensions before providing a destination or workspace.
+    /// This checks arguments only. Authentication is performed by open_record.
+    pub fn required_capacity(aad: &[u8], record: &[u8]) -> Result<usize, OpenArgumentError> {
+        if aad.len() > MAX_AAD {
+            return Err(OpenArgumentError::AssociatedDataTooLong);
+        }
+        if !(OVERHEAD..=MAX_RECORD).contains(&record.len()) || record[0] != 3 {
+            return Err(OpenArgumentError::InvalidFrame);
+        }
+        Ok(record.len() - OVERHEAD)
+    }
+
+    /// Validate caller-controlled dimensions without attempting authentication.
+    pub fn check_buffers(
+        aad: &[u8],
+        record: &[u8],
+        dest_capacity: usize,
+        workspace_capacity: usize,
+    ) -> Result<(), OpenArgumentError> {
+        let required = Self::required_capacity(aad, record)?;
+        if required > dest_capacity.min(workspace_capacity) {
+            return Err(OpenArgumentError::InsufficientCapacity { required });
+        }
+        Ok(())
+    }
     /// On success write only the plaintext prefix and return its length.
     /// Every returned error leaves the entire caller's buffer intact.
     /// Insufficient destination capacity also returns `InvalidRecord`. A
@@ -304,8 +378,21 @@ impl Opener {
         record: &[u8],
         output: &mut [u8],
     ) -> Result<usize, OpenError> {
-        ffi::preflight(&self.keys, aad, record, output.len())?;
-        ffi::open(&self.keys, aad, record, output)
+        let size = ffi::preflight(&self.keys, aad, record, output.len())?;
+        let mut workspace = OpenWorkspace::new(size)?;
+        self.open_record_with_workspace(aad, record, output, &mut workspace)
+    }
+
+    /// Open with preallocated scratch. Success writes only the authenticated
+    /// prefix. Every error preserves the caller's complete destination.
+    pub fn open_record_with_workspace(
+        &self,
+        aad: &[u8],
+        record: &[u8],
+        output: &mut [u8],
+        workspace: &mut OpenWorkspace,
+    ) -> Result<usize, OpenError> {
+        ffi::open(&self.keys, aad, record, output, &mut workspace.0)
     }
 
     pub fn open(&self, aad: &[u8], record: &[u8]) -> Result<Plaintext, OpenError> {

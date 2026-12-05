@@ -6,10 +6,9 @@ package body Records with SPARK_Mode is
 
    procedure Check_Outer (MAC : Key; AAD, Wire : Bytes; Valid : out Boolean) is
       L : constant Layout := Fields (Wire'Length);
-      H : constant Header_Buffer := Header (Wire (Nonce_First .. Cipher_First - 1), AAD);
       RC : Status;
    begin
-      Verify_Frame (MAC, H (1 .. Header_Base + AAD'Length), Wire (Cipher_First .. L.Outer_First - 1),
+      Verify_Frame (MAC, Wire (Nonce_First .. Cipher_First - 1), AAD, Wire (Cipher_First .. L.Outer_First - 1),
                     Wire (L.Outer_First .. Wire'Last), RC);
       Valid := RC = 0;
    end Check_Outer;
@@ -24,19 +23,15 @@ package body Records with SPARK_Mode is
             L : constant Layout := Fields (Wire'Length);
             IV : constant Nonce := Wire (Nonce_First .. Cipher_First - 1);
             Combined : Bytes renames Wire (Cipher_First .. L.Outer_First - 1);
-            H : constant Header_Buffer := Header (IV, AAD);
-            Used_H : Bytes renames H (1 .. Header_Base + AAD'Length);
             RC : Status;
             N  : Length;
          begin
-            Verify_Frame (MAC, Used_H, Combined, Wire (L.Outer_First .. Wire'Last), RC);
-            if RC = 0 then
-               Decrypt (Enc, IV, Used_H, Combined, Work (1 .. L.Count), N, RC);
-               if RC = 0 and then N = Length (L.Count) then
-                  Written := L.Count;
-                  OK := True;
-                  return;
-               end if;
+            Verify_And_Decrypt (Enc, MAC, IV, AAD, Combined, Wire (L.Outer_First .. Wire'Last),
+                                Work (1 .. L.Count), N, RC);
+            if RC = 0 and then N = Length (L.Count) then
+               Written := L.Count;
+               OK := True;
+               return;
             end if;
          end;
       end if;
@@ -139,7 +134,7 @@ package body Records with SPARK_Mode is
             Erase (Wire);
             return;
          end if;
-         Sign_Frame (MAC, Used_H, Combined, Tag, RC);
+         Sign_Frame (MAC, IV, AAD, Combined, Tag, RC);
          if RC = 0 then
             Byte_Strings.Equal_Values (Combined (Combined'First .. Combined'Last - Inner_Size),
                                        Expected (Expected'First .. Expected'Last - Inner_Size));

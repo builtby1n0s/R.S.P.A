@@ -51,27 +51,32 @@ package Sodium_Provider with SPARK_Mode is
      with Ghost, Pre => H'Length <= Header_Buffer'Length
        and then Combined'Length in Inner_Size .. Max_Text + Inner_Size;
 
-   procedure Sign_Frame (K : Key; H, Combined : Bytes; Tag : out MAC_Tag; RC : out Status)
-     with Global => null, Pre => H'Length <= Header_Buffer'Length
+   function Record_Header (IV : Nonce; AAD : Bytes) return Bytes is
+     (Header (IV, AAD) (1 .. Header_Base + AAD'Length))
+     with Ghost, Pre => AAD'Length <= Max_AAD;
+
+   procedure Sign_Frame (K : Key; IV : Nonce; AAD, Combined : Bytes; Tag : out MAC_Tag; RC : out Status)
+     with Global => null, Pre => AAD'Length <= Max_AAD
        and then Combined'Length in Inner_Size .. Max_Text + Inner_Size,
        Post => (if Sealing_Operational then RC = 0)
-         and then (if RC = 0 then Frame_Valid (K, H, Combined, Tag));
+         and then (if RC = 0 then Frame_Valid (K, Record_Header (IV, AAD), Combined, Tag));
 
-   procedure Verify_Frame (K : Key; H, Combined : Bytes; Tag : MAC_Tag; RC : out Status)
-     with Global => null, Pre => H'Length <= Header_Buffer'Length
+   procedure Verify_Frame (K : Key; IV : Nonce; AAD, Combined : Bytes; Tag : MAC_Tag; RC : out Status)
+     with Global => null, Pre => AAD'Length <= Max_AAD
        and then Combined'Length in Inner_Size .. Max_Text + Inner_Size,
-       Post => (RC = 0) = Frame_Valid (K, H, Combined, Tag);
+       Post => (RC = 0) = Frame_Valid (K, Record_Header (IV, AAD), Combined, Tag);
 
-   procedure Decrypt (K : Key; IV : Nonce; H, Combined : Bytes;
-                      Scratch : in out Bytes; N : out Length; RC : out Status)
+   procedure Verify_And_Decrypt (Enc, MAC : Key; IV : Nonce; AAD, Combined : Bytes; Tag : MAC_Tag;
+                                 Scratch : in out Bytes; N : out Length; RC : out Status)
      with Global => null,
-       Pre => H'Length <= Header_Buffer'Length
-         and then Scratch'First = 1 and then Scratch'Length <= Max_Text
+       Pre => AAD'Length <= Max_AAD and then Scratch'First = 1 and then Scratch'Length <= Max_Text
          and then Combined'Length = Scratch'Length + Inner_Size,
-       Post => (RC = 0 and then N = Length (Scratch'Length)) = AEAD_Valid (K, IV, H, Combined)
+       Post => (RC = 0 and then N = Length (Scratch'Length)) =
+         (Frame_Valid (MAC, Record_Header (IV, AAD), Combined, Tag)
+          and then AEAD_Valid (Enc, IV, Record_Header (IV, AAD), Combined))
          and then (if RC = 0 and then N = Length (Scratch'Length) then
                      (for all I in Scratch'Range =>
-                        Scratch (I) = Clear_Byte (K, IV, H, Combined, I)));
+                        Scratch (I) = Clear_Byte (Enc, IV, Record_Header (IV, AAD), Combined, I)));
    --  Decrypt can overwrite every scratch byte on failure.
 
    procedure Erase (Scratch : in out Bytes) with Global => null,
