@@ -1,4 +1,10 @@
-# R.S.P.A — Rust / SPARK Authenticated Records
+
+# WILL UPDATE CONSIDER CURRENT README AS DEPRECATED
+
+
+
+
+ R.S.P.A — Rust / SPARK Authenticated Records
 
 A standalone Windows x64 authenticated record library and file encryption CLI implementing **[format `0x03`](rust-spark-aead-design.md)**.
 
