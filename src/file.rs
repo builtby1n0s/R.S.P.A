@@ -42,7 +42,10 @@ pub(crate) fn invalid_path() -> Error {
 
 pub(crate) fn ordinary_name(name: &std::ffi::OsStr) -> bool {
     let name = name.to_string_lossy();
-    if name.contains([':', '/', '\\', '\0']) || name.ends_with([' ', '.']) {
+    if name.contains([':', '/', '\\', '\0'])
+        || name.ends_with([' ', '.'])
+        || name.chars().any(char::is_control)
+    {
         return false;
     }
     let base = name.split('.').next().unwrap_or("").trim_end();
@@ -72,6 +75,16 @@ pub(crate) fn ordinary_name(name: &std::ffi::OsStr) -> bool {
         );
     }
     true
+}
+
+/// Quote a path for terminal output, escaping every non-ASCII or nonprinting character.
+pub fn terminal_path(path: &Path) -> String {
+    let mut rendered = String::from("\"");
+    for character in path.to_string_lossy().chars() {
+        rendered.extend(character.escape_default());
+    }
+    rendered.push('"');
+    rendered
 }
 
 // NtCreateFile resolves the validated name in one no-reparse operation.
@@ -136,7 +149,7 @@ fn bounded_input(path: &Path, limit: usize) -> io::Result<(File, usize)> {
     if size > limit as u64 {
         return Err(Error::new(
             ErrorKind::InvalidInput,
-            format!("{} exceeds {limit} bytes", path.display()),
+            format!("{} exceeds {limit} bytes", terminal_path(path)),
         ));
     }
     Ok((file, size as usize))
@@ -151,7 +164,12 @@ pub(crate) fn new_output(path: &Path, private: bool) -> io::Result<File> {
             ffi::FileMode::Ciphertext
         },
     )
-    .map_err(|e| Error::new(e.kind(), format!("cannot create {} ({e})", path.display())))
+    .map_err(|e| {
+        Error::new(
+            e.kind(),
+            format!("cannot create {} ({e})", terminal_path(path)),
+        )
+    })
 }
 
 const FILE_MAGIC: &[u8; 8] = b"RSPAFS01";
@@ -657,6 +675,42 @@ pub fn decrypt_with_recovery(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::{OsStr, OsString};
+    use std::os::windows::ffi::OsStringExt;
+
+    #[test]
+    fn ordinary_names_reject_controls_without_rejecting_unicode() {
+        assert!(ordinary_name(OsStr::new("r\u{e9}sum\u{e9} 2026.txt")));
+        for name in [
+            "line\rreturn",
+            "line\nfeed",
+            "escape\u{1b}sequence",
+            "bell\u{7}name",
+            "delete\u{7f}name",
+            "next\u{85}line",
+        ] {
+            assert!(!ordinary_name(OsStr::new(name)), "accepted {name:?}");
+        }
+    }
+
+    #[test]
+    fn terminal_paths_are_quoted_and_ascii_escaped() {
+        assert_eq!(
+            terminal_path(Path::new("safe name\r\n\u{1b}\u{7}\u{7f}\u{85}r\u{e9}sum\u{e9}.txt")),
+            "\"safe name\\r\\n\\u{1b}\\u{7}\\u{7f}\\u{85}r\\u{e9}sum\\u{e9}.txt\""
+        );
+        assert_eq!(
+            terminal_path(Path::new(r#"C:\safe "file".txt"#)),
+            r#""C:\\safe \"file\".txt""#
+        );
+    }
+
+    #[test]
+    fn terminal_paths_escape_non_unicode_names() {
+        let name = OsString::from_wide(&[b'x' as u16, 0xd800]);
+        assert_eq!(terminal_path(Path::new(&name)), r#""x\u{fffd}""#);
+    }
+
     #[cfg(not(feature = "dpapi"))]
     #[test]
     fn unavailable_default_recovery_returns_an_error() {

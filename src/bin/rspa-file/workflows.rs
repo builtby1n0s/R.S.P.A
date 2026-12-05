@@ -150,10 +150,10 @@ fn execute(cmd: &str, args: &[OsString]) -> io::Result<ExitCode> {
         let _ = writeln!(
             io::stdout().lock(),
             "Verified {}",
-            paths[0].to_string_lossy()
+            file::terminal_path(Path::new(&paths[0]))
         );
     } else if let Some(path) = dst {
-        let _ = writeln!(io::stdout().lock(), "Wrote {}", path.display());
+        let _ = writeln!(io::stdout().lock(), "Wrote {}", file::terminal_path(path));
     }
     Ok(ExitCode::SUCCESS)
 }
