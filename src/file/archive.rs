@@ -236,11 +236,6 @@ pub fn decrypt(
     unlock: Unlock,
     aad: Option<&str>,
 ) -> io::Result<()> {
-    match std::fs::symlink_metadata(output) {
-        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error),
-    }
     archive_io::reserve_name_memory();
     let opener = load_opener(key, unlock)?;
     let ctx = workflows::context(aad, true)?;
