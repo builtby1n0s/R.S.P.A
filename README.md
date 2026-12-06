@@ -9,11 +9,12 @@
    **Status:** Research prototype (Windows 10 1703+ x64, local NTFS) · **Format:** `0x03` (`XChaCha20-Poly1305` + outer `HMAC-SHA-512-256`) · **SPARK:** `657 / 657` checks proved · **Wycheproof:** `612 /
     612` vectors passed · **License:** [Apache-2.0](LICENSE)
 
-  > [!WARNING]
-     **No Independent Human Security Audit (Use at Your Own Risk)**
+ > [!WARNING] 
+ **AI-Assisted & Unaudited (Use at Your Own Risk)**
     
-R.S.P.A has **not** undergone an independent third-party human cryptographic or implementation audit. Formal proofs, Wycheproof vectors, differential fuzzing, and internal triage checks do not replace
-    expert external review. Do not rely on this tool as the sole copy of critical or irreversible data without separate verified backups.
+ **R.S.P.A** was developed with AI assistance and has **not** undergone an independent third-party human security audit. While its record framing and plaintext-release logic are machine-checked by
+    GNATprove SPARK (`657/657` proved), CryptoVerif, C2SP Wycheproof (`612/612`), and 100M differential fuzz cases, automated verification does not replace expert human review. Do not rely on this tool as
+    the sole copy of critical or irreversible data without separate verified backups.
 
   ---
 
