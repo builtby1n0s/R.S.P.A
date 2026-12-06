@@ -17,6 +17,8 @@
     the sole copy of critical or irreversible data without separate verified backups.
 
   ---
+<img width="752" height="341" alt="RSPAMenu" src="https://github.com/user-attachments/assets/162d01cf-bf3a-415b-bcf2-4299ce7cbb06" />
+
 
    ## Highlights & Capabilities
 
