@@ -130,10 +130,10 @@
     rspa-file decrypt notes.rspa notes-restored.txt --key notes.key
     ```
 
-    > [!NOTE]
-    > - Output and key filenames must not already exist (`rspa-file` refuses to overwrite).
-    > - Keep both the `.rspa` file and `.key` file (plus your passphrase in portable mode).
-    > - Run `rspa-file --help` for all 28 subcommands.
+**Note!**
+ - Output and key filenames must not already exist (`rspa-file` refuses to overwrite).
+ - Keep both the `.rspa` file and `.key` file (plus your passphrase in portable mode).
+ - Run `rspa-file --help` for all 28 subcommands.
 
     ### 4. Rust API Example
 
